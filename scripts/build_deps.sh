@@ -36,7 +36,7 @@ FDK_AAC_SHA256="70b95857b958fb8f794489307a87845dde4cc1fcea060f3f29f40e4b2fe16c82
 OPUS_VERSION="1.6.1"
 OPUS_SHA256="6ffcb593207be92584df15b32466ed64bbec99109f007c82205f0194572411a1"
 LAME_VERSION="3.100"
-LAME_SHA256="ddfe36cab873794038ae2c1210557ad34857a4b6dc5826d5e30e84b0a4b4a0e"
+LAME_SHA256="ddfe36cab873794038ae2c1210557ad34857a4b6bdc515785d1da9e175b1da1e"
 
 FDK_AAC_URL="https://downloads.sourceforge.net/opencore-amr/fdk-aac-${FDK_AAC_VERSION}.tar.gz"
 OPUS_URL="https://downloads.xiph.org/releases/opus/opus-${OPUS_VERSION}.tar.gz"
@@ -136,27 +136,51 @@ log() {
     printf '\n==> %s\n' "$*" >&2
 }
 
+sha256_of() {
+    sha256sum "$1" | awk '{print $1}'
+}
+
 fetch() {
     # fetch <url> <sha256> <output_file>
     local url="$1" sha="$2" out="$3"
+    local name
+    name="$(basename "$out")"
 
+    # --- reuse cached archive if checksum matches ---
     if [[ -f "$out" ]]; then
-        if echo "${sha}  ${out}" | sha256sum -c - >/dev/null 2>&1; then
-            log "Using cached $(basename "$out")"
+        local cached
+        cached="$(sha256_of "$out")"
+        if [[ "$cached" == "$sha" ]]; then
+            log "Using cached ${name}"
             return 0
         fi
-        log "Cached archive has wrong checksum, re-downloading: $out"
+        log "Cached archive has wrong checksum, re-downloading: ${name}"
         rm -f "$out"
     fi
 
-    log "Downloading $(basename "$out")"
+    # --- download ---
+    log "Downloading ${name}"
     echo "    URL: ${url}"
     mkdir -p "$(dirname "$out")"
     curl -fL --retry 3 --retry-delay 5 -o "${out}.part" "$url"
     mv "${out}.part" "$out"
 
-    log "Verifying checksum of $(basename "$out")"
-    echo "${sha}  ${out}" | sha256sum -c -
+    # --- verify ---
+    local actual
+    actual="$(sha256_of "$out")"
+
+    log "SHA256 of ${name}"
+    echo "    expected: ${sha}" >&2
+    echo "    actual:   ${actual}" >&2
+
+    if [[ "$actual" != "$sha" ]]; then
+        echo "ERROR: SHA256 mismatch for ${name}" >&2
+        echo "  If the download is known-good, update the pinned *_SHA256" >&2
+        echo "  variable in scripts/build_deps.sh to the 'actual' value above." >&2
+        exit 1
+    fi
+
+    echo "    [OK]" >&2
 }
 
 unpack() {
