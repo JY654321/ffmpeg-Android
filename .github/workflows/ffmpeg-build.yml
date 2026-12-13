@@ -208,7 +208,6 @@ jobs:
             --disable-avdevice \
             --disable-avfilter \
             --disable-swscale \
-            --disable-postproc \
             --disable-programs \
             --disable-doc \
             --disable-debug \
