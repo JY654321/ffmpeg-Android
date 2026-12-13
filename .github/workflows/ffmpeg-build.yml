@@ -1,0 +1,140 @@
+name: Build FFmpeg Android arm64-v8a
+
+on:
+  workflow_dispatch:
+    inputs:
+      deps_run_id:
+        description: 'Run ID of the "Android ARM64 audio dependencies" run that produced the .a files'
+        required: true
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  build-ffmpeg:
+    name: Build libffmpeg.so
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+
+    env:
+      NDK_VERSION: '30.0.16248370'
+      ANDROID_API_LEVEL: '24'
+      PREFIX: ${{ github.workspace }}/prebuilt/android-arm64-v8a
+      FFMPEG_VERSION: '9.1'
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      # -------- 拿到之前构建好的 4 个 .a + include + pkgconfig --------
+      - name: Download audio deps
+        uses: actions/download-artifact@v4
+        with:
+          name: android-arm64-v8a-audio-deps
+          path: prebuilt/android-arm64-v8a
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          run-id: ${{ inputs.deps_run_id }}
+
+      - name: Show deps layout
+        run: find prebuilt/android-arm64-v8a -type f | sort
+
+      # -------- NDK --------
+      - name: Set up Java
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+
+      - name: Install pinned NDK
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
+          sdkmanager --install "ndk;${NDK_VERSION}"
+          echo "ANDROID_NDK_ROOT=${SDK_ROOT}/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
+
+      - name: Install host tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config curl ca-certificates xz-utils
+
+      # -------- 下载 FFmpeg 源码 --------
+      - name: Fetch FFmpeg source
+        run: |
+          set -Eeuo pipefail
+          curl -fL --retry 3 -o ffmpeg.tar.xz \
+            "https://ffmpeg.org/releases/ffmpeg-${FFMPEG_VERSION}.tar.xz"
+          tar -xf ffmpeg.tar.xz
+
+      # -------- configure --------
+      - name: Configure FFmpeg
+        shell: bash
+        working-directory: ${{ github.workspace }}
+        run: |
+          set -Eeuo pipefail
+          NDK_BIN="${ANDROID_NDK_ROOT}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+
+          export PKG_CONFIG_PATH="${PREFIX}/lib/pkgconfig"
+          export PKG_CONFIG_LIBDIR="${PKG_CONFIG_PATH}"
+
+          cd "ffmpeg-${FFMPEG_VERSION}"
+
+          ./configure \
+            --prefix="${PREFIX}" \
+            --enable-cross-compile \
+            --target-os=android \
+            --arch=aarch64 \
+            --cpu=cortex-x925 \
+            --cc="${NDK_BIN}/aarch64-linux-android${ANDROID_API_LEVEL}-clang" \
+            --cxx="${NDK_BIN}/aarch64-linux-android${ANDROID_API_LEVEL}-clang++" \
+            --ar="${NDK_BIN}/llvm-ar" \
+            --ranlib="${NDK_BIN}/llvm-ranlib" \
+            --nm="${NDK_BIN}/llvm-nm" \
+            --strip="${NDK_BIN}/llvm-strip" \
+            --enable-shared \
+            --disable-static \
+            --enable-pic \
+            --enable-nonfree \
+            --enable-libfdk-aac \
+            --enable-libopus \
+            --enable-libmp3lame \
+            --enable-jni \
+            --enable-mediacodec \
+            --disable-programs \
+            --disable-doc \
+            --disable-debug \
+            --disable-avdevice \
+            --extra-cflags="-O3 -fPIC -mcpu=cortex-x925" \
+            --extra-ldflags="-Wl,-z,max-page-size=16384"
+
+          echo '=== enabled external libraries ==='
+          grep -E '^CONFIG_LIB(FDK_AAC|OPUS|MP3LAME)=' ffbuild/config.mak
+
+      # -------- 构建 + 安装 --------
+      - name: Build FFmpeg
+        shell: bash
+        working-directory: ${{ github.workspace }}/ffmpeg-${{ env.FFMPEG_VERSION }}
+        run: |
+          set -Eeuo pipefail
+          make -j"$(nproc)"
+          make install
+
+          echo '=== libffmpeg.so ==='
+          ls -la "${PREFIX}/lib/libffmpeg.so"
+          "${ANDROID_NDK_ROOT}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf" \
+            -h "${PREFIX}/lib/libffmpeg.so" | grep -E 'Class:|Machine:'
+
+      # -------- 上传 --------
+      - name: Upload libffmpeg.so
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-arm64-v8a-libffmpeg
+          path: ${{ github.workspace }}/prebuilt/android-arm64-v8a/
+          if-no-files-found: error
+          retention-days: 30
