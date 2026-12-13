@@ -20,8 +20,16 @@ jobs:
       PREFIX: ${{ github.workspace }}/prebuilt/android-arm64-v8a
 
     steps:
+      # --------------------------------------------------
+      # Checkout
+      # --------------------------------------------------
+
       - name: Check out repository
         uses: actions/checkout@v7
+
+      # --------------------------------------------------
+      # Java / Android SDK
+      # --------------------------------------------------
 
       - name: Set up Java for Android SDK tools
         uses: actions/setup-java@v6
@@ -32,12 +40,17 @@ jobs:
       - name: Set up Android SDK command-line tools
         uses: android-actions/setup-android@v4
 
+      # --------------------------------------------------
+      # Install Android NDK
+      # --------------------------------------------------
+
       - name: Install pinned Android NDK
         shell: bash
         run: |
           set -Eeuo pipefail
 
           SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
+
           if [[ -z "${SDK_ROOT}" ]]; then
             echo 'Android SDK root was not exported by setup-android.' >&2
             exit 1
@@ -46,24 +59,38 @@ jobs:
           sdkmanager --install "ndk;${NDK_VERSION}"
 
           NDK_ROOT="${SDK_ROOT}/ndk/${NDK_VERSION}"
+
           if [[ ! -f "${NDK_ROOT}/source.properties" ]]; then
             echo "NDK installation not found at ${NDK_ROOT}" >&2
             exit 1
           fi
 
-          ACTUAL_NDK_VERSION="$(sed -n 's/^Pkg.Revision = //p' "${NDK_ROOT}/source.properties" | head -n1)"
+          ACTUAL_NDK_VERSION="$(
+            sed -n 's/^Pkg.Revision = //p' \
+              "${NDK_ROOT}/source.properties" | head -n1
+          )"
+
           if [[ "${ACTUAL_NDK_VERSION}" != "${NDK_VERSION}" ]]; then
             echo "Expected NDK ${NDK_VERSION}, found ${ACTUAL_NDK_VERSION}" >&2
             exit 1
           fi
 
           echo "ANDROID_NDK_ROOT=${NDK_ROOT}" >> "${GITHUB_ENV}"
-          echo "Using Android NDK ${ACTUAL_NDK_VERSION} at ${NDK_ROOT}"
+
+          echo "Using Android NDK ${ACTUAL_NDK_VERSION}"
+          echo "NDK path: ${NDK_ROOT}"
+
+      # --------------------------------------------------
+      # Host build dependencies
+      # --------------------------------------------------
 
       - name: Install host build tools
         shell: bash
         run: |
+          set -Eeuo pipefail
+
           sudo apt-get update
+
           sudo apt-get install --yes --no-install-recommends \
             build-essential \
             cmake \
@@ -77,20 +104,140 @@ jobs:
             automake \
             libtool
 
+      # --------------------------------------------------
+      # Cache downloaded source archives
+      # --------------------------------------------------
+
+      - name: Cache source archives
+        uses: actions/cache@v6
+        with:
+          path: .work/android-arm64-v8a/downloads
+          key: android-deps-src-${{ runner.os }}-ndk-${{ env.NDK_VERSION }}-${{ hashFiles('scripts/build_deps.sh') }}
+          restore-keys: |
+            android-deps-src-${{ runner.os }}-ndk-${{ env.NDK_VERSION }}-
+
+      # --------------------------------------------------
+      # Toolchain information
+      # --------------------------------------------------
+
       - name: Print toolchain information
         shell: bash
         run: |
           set -Eeuo pipefail
+
           echo '=== Host ==='
           uname -a
+
+          echo '=== Build tools ==='
           cmake --version
           ninja --version
           pkg-config --version
+
           echo '=== Android target compiler ==='
-          "${ANDROID_NDK_ROOT}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android${ANDROID_API_LEVEL}-clang" --version
+
+          "${ANDROID_NDK_ROOT}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android${ANDROID_API_LEVEL}-clang" \
+            --version
+
+          echo '=== Android target ==='
+          echo "ABI: arm64-v8a"
+          echo "API: ${ANDROID_API_LEVEL}"
+          echo "NDK: ${NDK_VERSION}"
+          echo "Jobs: ${BUILD_JOBS}"
+
+      # --------------------------------------------------
+      # Build third-party libraries
+      # --------------------------------------------------
 
       - name: Build and verify static Android ARM64 dependencies
         shell: bash
         working-directory: ${{ github.workspace }}
         run: |
           set -Eeuo pipefail
+
+          echo '=== Build environment ==='
+          echo "Workspace: ${GITHUB_WORKSPACE}"
+          echo "NDK: ${ANDROID_NDK_ROOT}"
+          echo "API: ${ANDROID_API_LEVEL}"
+          echo "PREFIX: ${PREFIX}"
+          echo "WORK_DIR: ${WORK_DIR}"
+
+          echo '=== Check build script ==='
+
+          test -f scripts/build_deps.sh
+
+          echo '=== Start dependency build ==='
+
+          bash scripts/build_deps.sh
+
+          echo '=== Verify installed libraries ==='
+
+          for archive in \
+            libfdk-aac.a \
+            libfdk-xhe-aac.a \
+            libopus.a \
+            libmp3lame.a; do
+
+            if [[ ! -s "${PREFIX}/lib/${archive}" ]]; then
+              echo "ERROR: Missing or empty archive: ${PREFIX}/lib/${archive}" >&2
+              exit 1
+            fi
+
+            echo "[OK] ${archive}"
+          done
+
+          echo '=== Build completed successfully ==='
+
+      # --------------------------------------------------
+      # Diagnose output, including failed builds
+      # --------------------------------------------------
+
+      - name: Diagnose dependency output
+        if: ${{ always() }}
+        shell: bash
+        run: |
+          set -u
+
+          echo "GITHUB_WORKSPACE=${GITHUB_WORKSPACE}"
+          echo "PREFIX=${PREFIX}"
+
+          if [[ -d "${PREFIX}" ]]; then
+
+            echo '=== Files currently installed under PREFIX ==='
+
+            find "${PREFIX}" \
+              -maxdepth 5 \
+              -type f \
+              -printf '%P\n' | sort
+
+          else
+
+            echo "PREFIX directory does not exist: ${PREFIX}"
+
+            echo '=== Candidate output directories ==='
+
+            find "${GITHUB_WORKSPACE}" \
+              -maxdepth 5 \
+              -type d \
+              \( -name prebuilt -o -name android-arm64-v8a \) \
+              -print || true
+
+          fi
+
+      # --------------------------------------------------
+      # Upload build artifacts
+      # --------------------------------------------------
+
+      - name: Upload static dependency bundle
+        if: success()
+        uses: actions/upload-artifact@v7
+        with:
+          name: android-arm64-v8a-audio-deps
+
+          path: ${{ github.workspace }}/prebuilt/android-arm64-v8a/
+
+          if-no-files-found: error
+          retention-days: 30
+          compression-level: 6
+          overwrite: false
+          include-hidden-files: false
+          archive: true
