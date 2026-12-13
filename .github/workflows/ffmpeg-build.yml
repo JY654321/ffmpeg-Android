@@ -94,9 +94,8 @@ jobs:
       # Manual link probes for the three external audio libs
       #
       # These use exactly the same compiler/linker flags that FFmpeg's
-      # `configure` will later use when probing `require "libX >= Y"`.
-      # If any probe fails, fail fast with a clear message before
-      # wasting 20 minutes on FFmpeg configure.
+      # `configure` will later use. If any probe fails, we fail fast
+      # with a clear message instead of a confusing "not found" error.
       # --------------------------------------------------
 
       - name: Manual link probes
@@ -118,7 +117,6 @@ jobs:
               "$header" "$body" > /tmp/probe.c
             echo
             echo "--- probing ${name} ---"
-            cat /tmp/probe.c
             if "${CLANG}" /tmp/probe.c \
                   -I"${PREFIX}/include" \
                   -L"${PREFIX}/lib" \
@@ -165,6 +163,17 @@ jobs:
 
       # --------------------------------------------------
       # Configure
+      #
+      # Minimal audio-only build:
+      #   - Only avutil / avcodec / avformat / swresample are built.
+      #   - avfilter / avdevice / swscale / postproc are disabled.
+      #   - Every internal component starts disabled, then a narrow
+      #     whitelist is enabled to match the Kotlin/JNI use case:
+      #         FLAC / WAV  ->  AAC / Opus / MP3
+      #   - xHE-AAC encoding is provided through fdk-aac 3.0.0.
+      #     `--enable-libfdk-aac` already pulls in the xHE-AAC
+      #     component via `fdk-aac.pc`; there is no separate
+      #     `--enable-libfdk-xhe-aac` flag in FFmpeg 9.1.
       # --------------------------------------------------
 
       - name: Configure FFmpeg
@@ -195,21 +204,32 @@ jobs:
             --disable-static \
             --enable-pic \
             --enable-nonfree \
-            --enable-libfdk-aac \
-            --enable-libopus \
-            --enable-libmp3lame \
-            --enable-jni \
-            --enable-mediacodec \
+            --disable-everything \
+            --disable-avdevice \
+            --disable-avfilter \
+            --disable-swscale \
+            --disable-postproc \
             --disable-programs \
             --disable-doc \
             --disable-debug \
-            --disable-avdevice \
+            --enable-demuxer=flac,wav \
+            --enable-decoder=flac,pcm_u8,pcm_s16le,pcm_s24le,pcm_s32le,pcm_f32le,pcm_f64le \
+            --enable-encoder=aac,libfdk_aac,libfdk_xhe_aac,libopus,libmp3lame \
+            --enable-muxer=ipod,mp3,opus,ogg \
+            --enable-protocol=file \
+            --enable-parser=flac \
+            --enable-libfdk-aac \
+            --enable-libopus \
+            --enable-libmp3lame \
             --extra-cflags="-O3 -fPIC -mcpu=cortex-x925 -I${PREFIX}/include" \
             --extra-ldflags="-L${PREFIX}/lib -Wl,-z,max-page-size=16384" \
             --extra-libs="-lm"
 
           echo '=== enabled external libraries ==='
           grep -E '^CONFIG_LIB(FDK_AAC|OPUS|MP3LAME)=' ffbuild/config.mak
+
+          echo '=== enabled encoders ==='
+          grep -E '^CONFIG_(AAC|LIBFDK_AAC|LIBFDK_XHE_AAC|LIBOPUS|LIBMP3LAME)_ENCODER=' ffbuild/config.mak
 
       # --------------------------------------------------
       # Build + install
@@ -223,13 +243,19 @@ jobs:
           make -j"$(nproc)"
           make install
 
+          NDK_BIN="${ANDROID_NDK_ROOT}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+
           echo '=== libffmpeg.so ==='
-          ls -la "${PREFIX}/lib/libffmpeg.so"
-          "${ANDROID_NDK_ROOT}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf" \
-            -h "${PREFIX}/lib/libffmpeg.so" | grep -E 'Class:|Machine:'
+          ls -lh "${PREFIX}/lib/libffmpeg.so"
+          "${NDK_BIN}/llvm-readelf" -h "${PREFIX}/lib/libffmpeg.so" \
+            | grep -E 'Class:|Machine:'
+
+          echo '=== exported codec symbols ==='
+          "${NDK_BIN}/llvm-nm" -D --defined-only "${PREFIX}/lib/libffmpeg.so" \
+            | grep -iE 'ff_(libfdk|libopus|libmp3lame)' | head -n 20 || true
 
       # --------------------------------------------------
-      # On any failure, dump the tail of config.log
+      # On any failure, dump relevant parts of config.log
       # so the exact cause of a `require` failure is visible.
       # --------------------------------------------------
 
@@ -241,9 +267,9 @@ jobs:
           set -u
           LOG="ffmpeg-${FFMPEG_VERSION}/ffbuild/config.log"
           if [[ -f "${LOG}" ]]; then
-            echo "=== grep libmp3lame/libfdk/libopus in ${LOG} ==="
-            grep -n -A 30 -B 5 -E 'libmp3lame|libfdk|libopus' "${LOG}" \
-              | tail -120 || true
+            echo "=== grep audio libs in ${LOG} ==="
+            grep -n -A 30 -B 5 -E 'libmp3lame|libfdk|libopus|Unknown option' "${LOG}" \
+              | tail -160 || true
             echo
             echo "=== last 200 lines of ${LOG} ==="
             tail -n 200 "${LOG}" || true
