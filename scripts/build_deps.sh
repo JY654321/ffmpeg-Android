@@ -285,19 +285,39 @@ verify_installed() {
         exit 1
     fi
 
+    # -------------------------------------------------------------------------
     # Confirm that we really built for the target core by inspecting one object.
+    # NOTE: do not use a RETURN trap that references a `local` var here --
+    # RETURN fires after the function frame is gone, so `set -u` will abort.
+    # -------------------------------------------------------------------------
     log "Sanity-checking one object in libfdk-aac.a"
+
     local tmpdir
     tmpdir="$(mktemp -d)"
-    trap 'rm -rf "${tmpdir}"' RETURN
-    ( cd "${tmpdir}" && "${AR}" x "${PREFIX}/lib/libfdk-aac.a" )
-    local first_obj
-    first_obj="$(find "${tmpdir}" -name '*.o' | head -n1 || true)"
-    if [[ -n "${first_obj}" ]]; then
-        echo "    Object: $(basename "${first_obj}")"
-        "${READELF}" -A "${first_obj}" 2>/dev/null | grep -iE 'cpu_arch|CPU_arch|Tag_CPU' >&2 || \
-            echo "    (no build-attribute tag reported)" >&2
-    fi
+
+    (
+        cd "${tmpdir}" || exit 1
+        "${AR}" x "${PREFIX}/lib/libfdk-aac.a"
+
+        local first_obj
+        first_obj="$(find . -name '*.o' | head -n1 || true)"
+        if [[ -n "${first_obj}" ]]; then
+            echo "    Object: $(basename "${first_obj}")"
+
+            # Try ARM/AArch64 build attributes first.
+            if ! "${READELF}" -A "${first_obj}" 2>/dev/null \
+                    | grep -iE 'Tag_CPU|CPU_arch' >&2; then
+                # Fall back to the ELF header (Machine/Flags), which is always present.
+                echo "    (no build-attribute tag reported; showing ELF header)" >&2
+                "${READELF}" -h "${first_obj}" 2>/dev/null \
+                    | grep -E 'Machine|Flags|Class' >&2 || true
+            fi
+        else
+            echo "    (no .o found inside archive?)" >&2
+        fi
+    )
+
+    rm -rf "${tmpdir}"
 
     log "All static libraries present in ${PREFIX}"
     echo "    NOTE: These archives are Cortex-X925/X4-only. Runtime MUST pin" >&2
