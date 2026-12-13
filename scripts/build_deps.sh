@@ -93,3 +93,179 @@ for tool in "${CC}" "${CXX}" "${AR}" "${RANLIB}" "${NM}" "${STRIP}" "${READELF}"
         exit 1
     }
 done
+
+# =============================================================================
+# Build helpers
+# =============================================================================
+log() {
+    printf '\n==> %s\n' "$*" >&2
+}
+
+fetch() {
+    # fetch <url> <sha256> <output_file>
+    local url="$1" sha="$2" out="$3"
+
+    if [[ -f "$out" ]]; then
+        if echo "${sha}  ${out}" | sha256sum -c - >/dev/null 2>&1; then
+            log "Using cached $(basename "$out")"
+            return 0
+        fi
+        log "Cached archive has wrong checksum, re-downloading: $out"
+        rm -f "$out"
+    fi
+
+    log "Downloading $(basename "$out") from ${url}"
+    mkdir -p "$(dirname "$out")"
+    curl -fL --retry 3 --retry-delay 5 -o "${out}.part" "$url"
+    mv "${out}.part" "$out"
+
+    log "Verifying checksum of $(basename "$out")"
+    echo "${sha}  ${out}" | sha256sum -c -
+}
+
+unpack() {
+    # unpack <archive> <dest_dir>; tarball contains a single top-level dir
+    local archive="$1" dest="$2"
+    local name
+    name="$(basename "$archive" .tar.gz)"
+    local target="${dest}/${name}"
+
+    rm -rf "$target"
+    mkdir -p "$dest"
+    log "Extracting $(basename "$archive") -> ${dest}"
+    tar -xzf "$archive" -C "$dest"
+}
+
+# Common autotools flags for every library.
+COMMON_CONFIGURE_FLAGS=(
+    --host="${TARGET_TRIPLE}"
+    --prefix="${PREFIX}"
+    --enable-static
+    --disable-shared
+    CC="${CC}"
+    CXX="${CXX}"
+    AR="${AR}"
+    RANLIB="${RANLIB}"
+    NM="${NM}"
+    STRIP="${STRIP}"
+    CFLAGS="-fPIC -O2 -DANDROID"
+    CXXFLAGS="-fPIC -O2 -DANDROID"
+)
+
+# -----------------------------------------------------------------------------
+# libfdk-aac / libfdk-xhe-aac
+# -----------------------------------------------------------------------------
+build_fdk_aac() {
+    local src="${SOURCE_DIR}/fdk-aac-${FDK_AAC_VERSION}"
+    local build="${BUILD_DIR}/fdk-aac"
+
+    log "Building fdk-aac ${FDK_AAC_VERSION}"
+
+    if [[ ! -x "${src}/configure" ]]; then
+        log "fdk-aac: no pre-generated ./configure, running autoreconf"
+        ( cd "$src" && autoreconf -fiv )
+    fi
+
+    rm -rf "$build"; mkdir -p "$build"
+    (
+        cd "$build"
+        "${src}/configure" "${COMMON_CONFIGURE_FLAGS[@]}"
+        make -j"${BUILD_JOBS}"
+        make install
+    )
+}
+
+# -----------------------------------------------------------------------------
+# libopus
+# -----------------------------------------------------------------------------
+build_opus() {
+    local src="${SOURCE_DIR}/opus-${OPUS_VERSION}"
+    local build="${BUILD_DIR}/opus"
+
+    log "Building opus ${OPUS_VERSION}"
+
+    rm -rf "$build"; mkdir -p "$build"
+    (
+        cd "$build"
+        "${src}/configure" \
+            "${COMMON_CONFIGURE_FLAGS[@]}" \
+            --disable-doc \
+            --disable-extra-programs
+        make -j"${BUILD_JOBS}"
+        make install
+    )
+}
+
+# -----------------------------------------------------------------------------
+# libmp3lame
+# -----------------------------------------------------------------------------
+build_lame() {
+    local src="${SOURCE_DIR}/lame-${LAME_VERSION}"
+    local build="${BUILD_DIR}/lame"
+
+    log "Building lame ${LAME_VERSION}"
+
+    rm -rf "$build"; mkdir -p "$build"
+    (
+        cd "$build"
+        "${src}/configure" \
+            "${COMMON_CONFIGURE_FLAGS[@]}" \
+            --disable-frontend \
+            --disable-decoder
+        make -j"${BUILD_JOBS}"
+        make install
+    )
+}
+
+# -----------------------------------------------------------------------------
+# Verification
+# -----------------------------------------------------------------------------
+verify_installed() {
+    local missing=0
+    log "Verifying installed static archives under ${PREFIX}/lib"
+
+    for lib in libfdk-aac.a libfdk-xhe-aac.a libopus.a libmp3lame.a; do
+        if [[ -s "${PREFIX}/lib/${lib}" ]]; then
+            printf '  [OK]   %s\n' "${lib}" >&2
+        else
+            printf '  [FAIL] %s\n' "${lib}" >&2
+            missing=1
+        fi
+    done
+
+    if (( missing )); then
+        echo "ERROR: One or more static archives are missing." >&2
+        echo "--- ${PREFIX} contents ---" >&2
+        find "${PREFIX}" -type f -printf '%P\n' 2>/dev/null | sort >&2 || true
+        exit 1
+    fi
+
+    log "All static libraries present in ${PREFIX}"
+}
+
+# =============================================================================
+# Main
+# =============================================================================
+main() {
+    mkdir -p "${DOWNLOAD_DIR}" "${SOURCE_DIR}" "${BUILD_DIR}" "${PREFIX}"
+
+    # ---- Download ----
+    fetch "${FDK_AAC_URL}" "${FDK_AAC_SHA256}" "${DOWNLOAD_DIR}/fdk-aac-${FDK_AAC_VERSION}.tar.gz"
+    fetch "${OPUS_URL}"    "${OPUS_SHA256}"    "${DOWNLOAD_DIR}/opus-${OPUS_VERSION}.tar.gz"
+    fetch "${LAME_URL}"    "${LAME_SHA256}"    "${DOWNLOAD_DIR}/lame-${LAME_VERSION}.tar.gz"
+
+    # ---- Extract ----
+    unpack "${DOWNLOAD_DIR}/fdk-aac-${FDK_AAC_VERSION}.tar.gz" "${SOURCE_DIR}"
+    unpack "${DOWNLOAD_DIR}/opus-${OPUS_VERSION}.tar.gz"       "${SOURCE_DIR}"
+    unpack "${DOWNLOAD_DIR}/lame-${LAME_VERSION}.tar.gz"       "${SOURCE_DIR}"
+
+    # ---- Build & install ----
+    build_fdk_aac
+    build_opus
+    build_lame
+
+    # ---- Sanity check ----
+    verify_installed
+}
+
+main "$@"
