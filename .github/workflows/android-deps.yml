@@ -94,3 +94,53 @@ jobs:
         run: bash scripts/build_deps.sh
 
       - name: Diagnose dependency output
+        if: ${{ always() }}
+        shell: bash
+        run: |
+          set -u
+          echo "GITHUB_WORKSPACE=${GITHUB_WORKSPACE}"
+          echo "PREFIX=${PREFIX}"
+
+          if [[ -d "${PREFIX}" ]]; then
+            echo '=== Files currently installed under PREFIX ==='
+            find "${PREFIX}" -maxdepth 4 -type f -printf '%P\n' | sort
+          else
+            echo "PREFIX directory does not exist: ${PREFIX}"
+            echo 'Candidate output directories:'
+            find "${GITHUB_WORKSPACE}" -maxdepth 5 -type d \
+              \( -name prebuilt -o -name android-arm64-v8a \) -print || true
+          fi
+
+      - name: Verify dependency output directory
+        if: success()
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          [[ -d "${PREFIX}" ]] || {
+            echo "ERROR: Dependency prefix does not exist: ${PREFIX}" >&2
+            exit 1
+          }
+
+          for archive in \
+            libfdk-aac.a \
+            libfdk-xhe-aac.a \
+            libopus.a \
+            libmp3lame.a; do
+            if [[ ! -s "${PREFIX}/lib/${archive}" ]]; then
+              echo "ERROR: Required archive is missing or empty: ${PREFIX}/lib/${archive}" >&2
+              exit 1
+            fi
+          done
+          echo "Verified dependency bundle at ${PREFIX}"
+
+      - name: Upload static dependency bundle
+        if: success()
+        uses: actions/upload-artifact@v7
+        with:
+          name: android-arm64-v8a-audio-deps
+          path: ${{ env.PREFIX }}/
+          if-no-files-found: error
+          retention-days: 30
+          compression-level: 6
+          overwrite: false
+          include-hidden-files: false
