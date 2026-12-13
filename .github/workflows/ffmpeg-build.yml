@@ -24,10 +24,17 @@ jobs:
       FFMPEG_VERSION: '9.1'
 
     steps:
+      # --------------------------------------------------
+      # Checkout
+      # --------------------------------------------------
+
       - name: Check out repository
         uses: actions/checkout@v7
 
-      # -------- 拿到之前构建好的 4 个 .a + include + pkgconfig --------
+      # --------------------------------------------------
+      # Download the prebuilt .a + include + pkgconfig
+      # --------------------------------------------------
+
       - name: Download audio deps
         uses: actions/download-artifact@v4
         with:
@@ -37,9 +44,15 @@ jobs:
           run-id: ${{ inputs.deps_run_id }}
 
       - name: Show deps layout
-        run: find prebuilt/android-arm64-v8a -type f | sort
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          find prebuilt/android-arm64-v8a -type f | sort
 
-      # -------- NDK --------
+      # --------------------------------------------------
+      # Java / Android SDK / NDK
+      # --------------------------------------------------
+
       - name: Set up Java
         uses: actions/setup-java@v6
         with:
@@ -54,24 +67,106 @@ jobs:
         run: |
           set -Eeuo pipefail
           SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
+          if [[ -z "${SDK_ROOT}" ]]; then
+            echo 'Android SDK root was not exported by setup-android.' >&2
+            exit 1
+          fi
+
           sdkmanager --install "ndk;${NDK_VERSION}"
-          echo "ANDROID_NDK_ROOT=${SDK_ROOT}/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
+          NDK_ROOT="${SDK_ROOT}/ndk/${NDK_VERSION}"
+          if [[ ! -f "${NDK_ROOT}/source.properties" ]]; then
+            echo "NDK installation not found at ${NDK_ROOT}" >&2
+            exit 1
+          fi
+
+          echo "ANDROID_NDK_ROOT=${NDK_ROOT}" >> "$GITHUB_ENV"
+          echo "Using Android NDK at ${NDK_ROOT}"
 
       - name: Install host tools
+        shell: bash
         run: |
+          set -Eeuo pipefail
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             build-essential pkg-config curl ca-certificates xz-utils
 
-      # -------- 下载 FFmpeg 源码 --------
+      # --------------------------------------------------
+      # Manual link probes for the three external audio libs
+      #
+      # These use exactly the same compiler/linker flags that FFmpeg's
+      # `configure` will later use when probing `require "libX >= Y"`.
+      # If any probe fails, fail fast with a clear message before
+      # wasting 20 minutes on FFmpeg configure.
+      # --------------------------------------------------
+
+      - name: Manual link probes
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          NDK_BIN="${ANDROID_NDK_ROOT}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          CLANG="${NDK_BIN}/aarch64-linux-android${ANDROID_API_LEVEL}-clang"
+
+          echo '=== include dirs ==='
+          find "${PREFIX}/include" -maxdepth 2 -type d | sort
+
+          echo '=== library files ==='
+          ls -la "${PREFIX}/lib"/*.a
+
+          probe() {
+            local name="$1" header="$2" body="$3" libs="$4"
+            printf '#include <%s>\nint main(void){ %s; return 0; }\n' \
+              "$header" "$body" > /tmp/probe.c
+            echo
+            echo "--- probing ${name} ---"
+            cat /tmp/probe.c
+            if "${CLANG}" /tmp/probe.c \
+                  -I"${PREFIX}/include" \
+                  -L"${PREFIX}/lib" \
+                  ${libs} \
+                  -o /tmp/probe.out 2>/tmp/probe.err; then
+              echo "[OK] ${name}"
+            else
+              echo "[FAIL] ${name}"
+              echo '--- stderr ---'
+              cat /tmp/probe.err
+              return 1
+            fi
+          }
+
+          probe "libfdk-aac" \
+                "fdk-aac/aacenc_lib.h" \
+                "aacEncOpen(0,0,0)" \
+                "-lfdk-aac -lm"
+
+          probe "libopus" \
+                "opus/opus.h" \
+                "opus_encoder_create(48000,2,2049,0)" \
+                "-lopus -lm"
+
+          probe "libmp3lame" \
+                "lame/lame.h" \
+                "lame_set_VBR_quality(0,0)" \
+                "-lmp3lame -lm"
+
+          echo
+          echo '=== all three probes passed ==='
+
+      # --------------------------------------------------
+      # Fetch FFmpeg source
+      # --------------------------------------------------
+
       - name: Fetch FFmpeg source
+        shell: bash
         run: |
           set -Eeuo pipefail
           curl -fL --retry 3 -o ffmpeg.tar.xz \
             "https://ffmpeg.org/releases/ffmpeg-${FFMPEG_VERSION}.tar.xz"
           tar -xf ffmpeg.tar.xz
 
-      # -------- configure --------
+      # --------------------------------------------------
+      # Configure
+      # --------------------------------------------------
+
       - name: Configure FFmpeg
         shell: bash
         working-directory: ${{ github.workspace }}
@@ -109,13 +204,17 @@ jobs:
             --disable-doc \
             --disable-debug \
             --disable-avdevice \
-            --extra-cflags="-O3 -fPIC -mcpu=cortex-x925" \
-            --extra-ldflags="-Wl,-z,max-page-size=16384"
+            --extra-cflags="-O3 -fPIC -mcpu=cortex-x925 -I${PREFIX}/include" \
+            --extra-ldflags="-L${PREFIX}/lib -Wl,-z,max-page-size=16384" \
+            --extra-libs="-lm"
 
           echo '=== enabled external libraries ==='
           grep -E '^CONFIG_LIB(FDK_AAC|OPUS|MP3LAME)=' ffbuild/config.mak
 
-      # -------- 构建 + 安装 --------
+      # --------------------------------------------------
+      # Build + install
+      # --------------------------------------------------
+
       - name: Build FFmpeg
         shell: bash
         working-directory: ${{ github.workspace }}/ffmpeg-${{ env.FFMPEG_VERSION }}
@@ -129,7 +228,33 @@ jobs:
           "${ANDROID_NDK_ROOT}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf" \
             -h "${PREFIX}/lib/libffmpeg.so" | grep -E 'Class:|Machine:'
 
-      # -------- 上传 --------
+      # --------------------------------------------------
+      # On any failure, dump the tail of config.log
+      # so the exact cause of a `require` failure is visible.
+      # --------------------------------------------------
+
+      - name: Dump config.log on failure
+        if: failure()
+        shell: bash
+        working-directory: ${{ github.workspace }}
+        run: |
+          set -u
+          LOG="ffmpeg-${FFMPEG_VERSION}/ffbuild/config.log"
+          if [[ -f "${LOG}" ]]; then
+            echo "=== grep libmp3lame/libfdk/libopus in ${LOG} ==="
+            grep -n -A 30 -B 5 -E 'libmp3lame|libfdk|libopus' "${LOG}" \
+              | tail -120 || true
+            echo
+            echo "=== last 200 lines of ${LOG} ==="
+            tail -n 200 "${LOG}" || true
+          else
+            echo "config.log not found at ${LOG}"
+          fi
+
+      # --------------------------------------------------
+      # Upload
+      # --------------------------------------------------
+
       - name: Upload libffmpeg.so
         if: success()
         uses: actions/upload-artifact@v4
