@@ -185,6 +185,9 @@ jobs:
             echo "[OK] ${archive}"
           done
 
+          # Expose the pkg-config dir for any later FFmpeg configure step.
+          echo "PKG_CONFIG_PATH=${PREFIX}/lib/pkgconfig" >> "${GITHUB_ENV}"
+
           echo '=== Build completed successfully ==='
 
       # --------------------------------------------------
