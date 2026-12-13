@@ -10,6 +10,20 @@
 #
 # The resulting prefix also contains the headers and pkg-config files needed
 # by FFmpeg's configure script. No JNI or final .so is built here.
+#
+# -----------------------------------------------------------------------------
+# !! IMPORTANT !!
+# This build uses aggressive big-core tuning:
+#
+#     -mcpu=cortex-x925
+#
+# The produced .a archives contain ARMv9.2 code (SVE2 etc.) that WILL crash
+# with SIGILL if executed on Cortex-A720 / A7xx little cores. The runtime
+# MUST pin every thread that touches these libraries to the performance-core
+# cluster of the target SoC (e.g. CPUs 4-7 on Dimensity 9400: X925 + 3x X4).
+# Do NOT distribute binaries built from this prefix without enforcing CPU
+# affinity at runtime.
+# -----------------------------------------------------------------------------
 
 set -Eeuo pipefail
 
@@ -94,8 +108,29 @@ for tool in "${CC}" "${CXX}" "${AR}" "${RANLIB}" "${NM}" "${STRIP}" "${READELF}"
     }
 done
 
+# -----------------------------------------------------------------------------
+# Sanity check: does this Clang recognize -mcpu=cortex-x925 ?
+# Fails fast before we download anything.
+# -----------------------------------------------------------------------------
+TARGET_MCPU="cortex-x925"
+
+echo '==> Checking that Clang accepts -mcpu='"${TARGET_MCPU}"
+if ! printf 'int main(void){return 0;}\n' \
+    | "${CC}" -x c -c -o /dev/null -mcpu="${TARGET_MCPU}" - 2>/tmp/mcpu_probe.err; then
+    echo "ERROR: ${CC} does not accept -mcpu=${TARGET_MCPU}." >&2
+    echo '--- compiler stderr ---' >&2
+    cat /tmp/mcpu_probe.err >&2 || true
+    echo '--- clang version ---' >&2
+    "${CC}" --version >&2 || true
+    echo 'You may need a newer NDK, or lower TARGET_MCPU to cortex-x4 / cortex-a720.' >&2
+    rm -f /tmp/mcpu_probe.err
+    exit 1
+fi
+rm -f /tmp/mcpu_probe.err
+echo '    [OK] -mcpu='"${TARGET_MCPU}"' is supported'
+
 # =============================================================================
-# Build helpers
+# Helpers
 # =============================================================================
 log() {
     printf '\n==> %s\n' "$*" >&2
@@ -114,7 +149,8 @@ fetch() {
         rm -f "$out"
     fi
 
-    log "Downloading $(basename "$out") from ${url}"
+    log "Downloading $(basename "$out")"
+    echo "    URL: ${url}"
     mkdir -p "$(dirname "$out")"
     curl -fL --retry 3 --retry-delay 5 -o "${out}.part" "$url"
     mv "${out}.part" "$out"
@@ -136,7 +172,16 @@ unpack() {
     tar -xzf "$archive" -C "$dest"
 }
 
+# -----------------------------------------------------------------------------
 # Common autotools flags for every library.
+#
+# The flags below are the "big-core only" configuration:
+#   -O3                                 aggressive optimisation
+#   -mcpu=cortex-x925                   ARMv9.2 features + X925/X4 scheduling
+#   -fPIC                               required because these .a go into a .so
+#
+# Reminder: the produced objects MUST only ever run on X925/X4 cores.
+# -----------------------------------------------------------------------------
 COMMON_CONFIGURE_FLAGS=(
     --host="${TARGET_TRIPLE}"
     --prefix="${PREFIX}"
@@ -148,8 +193,8 @@ COMMON_CONFIGURE_FLAGS=(
     RANLIB="${RANLIB}"
     NM="${NM}"
     STRIP="${STRIP}"
-    CFLAGS="-fPIC -O2 -DANDROID"
-    CXXFLAGS="-fPIC -O2 -DANDROID"
+    CFLAGS="-fPIC -O3 -DANDROID -mcpu=${TARGET_MCPU}"
+    CXXFLAGS="-fPIC -O3 -DANDROID -mcpu=${TARGET_MCPU}"
 )
 
 # -----------------------------------------------------------------------------
@@ -226,9 +271,9 @@ verify_installed() {
 
     for lib in libfdk-aac.a libfdk-xhe-aac.a libopus.a libmp3lame.a; do
         if [[ -s "${PREFIX}/lib/${lib}" ]]; then
-            printf '  [OK]   %s\n' "${lib}" >&2
+            printf '    [OK]   %s\n' "${lib}" >&2
         else
-            printf '  [FAIL] %s\n' "${lib}" >&2
+            printf '    [FAIL] %s\n' "${lib}" >&2
             missing=1
         fi
     done
@@ -240,7 +285,23 @@ verify_installed() {
         exit 1
     fi
 
+    # Confirm that we really built for the target core by inspecting one object.
+    log "Sanity-checking one object in libfdk-aac.a"
+    local tmpdir
+    tmpdir="$(mktemp -d)"
+    trap 'rm -rf "${tmpdir}"' RETURN
+    ( cd "${tmpdir}" && "${AR}" x "${PREFIX}/lib/libfdk-aac.a" )
+    local first_obj
+    first_obj="$(find "${tmpdir}" -name '*.o' | head -n1 || true)"
+    if [[ -n "${first_obj}" ]]; then
+        echo "    Object: $(basename "${first_obj}")"
+        "${READELF}" -A "${first_obj}" 2>/dev/null | grep -iE 'cpu_arch|CPU_arch|Tag_CPU' >&2 || \
+            echo "    (no build-attribute tag reported)" >&2
+    fi
+
     log "All static libraries present in ${PREFIX}"
+    echo "    NOTE: These archives are Cortex-X925/X4-only. Runtime MUST pin" >&2
+    echo "          worker threads to the performance-core cluster." >&2
 }
 
 # =============================================================================
