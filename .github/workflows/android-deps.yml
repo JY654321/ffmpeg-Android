@@ -1,0 +1,102 @@
+name: Android ARM64 audio dependencies
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-dependencies:
+    name: Build Android arm64-v8a dependencies
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+
+    env:
+      NDK_VERSION: '30.0.16248370'
+      ANDROID_API_LEVEL: '24'
+      BUILD_JOBS: '4'
+      WORK_DIR: ${{ github.workspace }}/.work/android-arm64-v8a
+      PREFIX: ${{ github.workspace }}/prebuilt/android-arm64-v8a
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Set up Java for Android SDK tools
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK command-line tools
+        uses: android-actions/setup-android@v4
+
+      - name: Install pinned Android NDK
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
+          if [[ -z "${SDK_ROOT}" ]]; then
+            echo 'Android SDK root was not exported by setup-android.' >&2
+            exit 1
+          fi
+
+          sdkmanager --install "ndk;${NDK_VERSION}"
+
+          NDK_ROOT="${SDK_ROOT}/ndk/${NDK_VERSION}"
+          if [[ ! -f "${NDK_ROOT}/source.properties" ]]; then
+            echo "NDK installation not found at ${NDK_ROOT}" >&2
+            exit 1
+          fi
+
+          ACTUAL_NDK_VERSION="$(sed -n 's/^Pkg.Revision = //p' "${NDK_ROOT}/source.properties" | head -n1)"
+          if [[ "${ACTUAL_NDK_VERSION}" != "${NDK_VERSION}" ]]; then
+            echo "Expected NDK ${NDK_VERSION}, found ${ACTUAL_NDK_VERSION}" >&2
+            exit 1
+          fi
+
+          echo "ANDROID_NDK_ROOT=${NDK_ROOT}" >> "${GITHUB_ENV}"
+          echo "Using Android NDK ${ACTUAL_NDK_VERSION} at ${NDK_ROOT}"
+
+      - name: Install host build tools
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends \
+            build-essential \
+            cmake \
+            ninja-build \
+            pkg-config \
+            curl \
+            ca-certificates \
+            tar \
+            gzip \
+            autoconf \
+            automake \
+            libtool
+
+      - name: Print toolchain information
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          echo '=== Host ==='
+          uname -a
+          cmake --version
+          ninja --version
+          pkg-config --version
+          echo '=== Android target compiler ==='
+          "${ANDROID_NDK_ROOT}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android${ANDROID_API_LEVEL}-clang" --version
+
+      - name: Build static Android ARM64 dependencies
+        shell: bash
+        run: bash scripts/build_deps.sh
+
+      - name: Upload static dependency bundle
+        uses: actions/upload-artifact@v7
+        with:
+          name: android-arm64-v8a-audio-deps
+          path: prebuilt/android-arm64-v8a/
+          if-no-files-found: error
+          retention-days: 30
