@@ -220,7 +220,6 @@ jobs:
             --enable-nonfree \
             --disable-everything \
             --disable-avdevice \
-            --disable-avfilter \
             --disable-swscale \
             --disable-ffplay \
             --disable-ffprobe \
