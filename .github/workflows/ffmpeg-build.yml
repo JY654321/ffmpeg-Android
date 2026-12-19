@@ -224,6 +224,11 @@ jobs:
             --disable-ffplay \
             --disable-ffprobe \
             --enable-ffmpeg \
+            --enable-filter=aresample
+            --enable-filter=aformat
+            --enable-filter=anull
+            --enable-filter=anullsrc
+            --enable-filter=atrim
             --disable-doc \
             --disable-debug \
             --enable-static \
