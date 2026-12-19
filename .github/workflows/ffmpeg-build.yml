@@ -13,7 +13,7 @@ permissions:
 
 jobs:
   build-ffmpeg:
-    name: Build Android arm64-v8a FFmpeg shared libraries
+    Build Android arm64-v8a FFmpeg executable
     runs-on: ubuntu-latest
     timeout-minutes: 120
 
@@ -135,7 +135,7 @@ jobs:
           probe "libfdk-aac" \
                 "fdk-aac/aacenc_lib.h" \
                 "aacEncOpen(0,0,0)" \
-                "-lfdk-aac -lm"
+                "-lfdk-aac -lc++_static -lm"
 
           probe "libopus" \
                 "opus/opus.h" \
@@ -216,29 +216,33 @@ jobs:
             --ranlib="${NDK_BIN}/llvm-ranlib" \
             --nm="${NDK_BIN}/llvm-nm" \
             --strip="${NDK_BIN}/llvm-strip" \
-            --enable-shared \
-            --disable-static \
             --enable-pic \
             --enable-nonfree \
             --disable-everything \
             --disable-avdevice \
             --disable-avfilter \
             --disable-swscale \
-            --disable-programs \
+            --disable-ffplay \
+            --disable-ffprobe \
             --disable-doc \
             --disable-debug \
-            --enable-demuxer=flac,wav \
+            --enable-static \
+            --disable-shared \
             --enable-decoder=flac,pcm_u8,pcm_s16le,pcm_s24le,pcm_s32le,pcm_f32le,pcm_f64le \
-            --enable-encoder=aac,libfdk_aac,libfdk_xhe_aac,libopus,libmp3lame \
-            --enable-muxer=ipod,mp3,opus,ogg \
-            --enable-protocol=file \
+            --enable-encoder=aac,flac,libfdk_aac,libfdk_xhe_aac,libopus,libmp3lame,pcm_u8,pcm_s16le,pcm_s24le,pcm_s32le,pcm_f32le,pcm_f64le \
+            --enable-muxer=flac,ipod,mp3,opus,ogg,wav \
+            --enable-zlib \
+            --enable-protocol=file,pipe \
             --enable-parser=flac \
             --enable-libfdk-aac \
+            --enable-libfdk-xhe-aac \
             --enable-libopus \
             --enable-libmp3lame \
+            --enable-demuxer=flac,wav \
             --extra-cflags="-O3 -fPIC -mcpu=cortex-x925 -I${PREFIX}/include" \
-            --extra-ldflags="-L${PREFIX}/lib -Wl,-z,max-page-size=16384" \
-            --extra-libs="-lm"
+            --extra-ldflags="-L${PREFIX}/lib -Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384" \
+            --extra-libs="-lc++_static -lm" \
+            --pkg-config-flags=--static 
 
           echo
           echo '=== enabled external libraries ==='
@@ -267,34 +271,63 @@ jobs:
         working-directory: ${{ github.workspace }}/ffmpeg-${{ env.FFMPEG_VERSION }}
         run: |
           set -Eeuo pipefail
+
           make -j"$(nproc)"
           make install
 
           NDK_BIN="${ANDROID_NDK_ROOT}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          FFMPEG_BIN="${PREFIX}/bin/ffmpeg"
+
+          # 检查可执行文件
+          if [[ ! -f "${FFMPEG_BIN}" ]]; then
+            echo "ERROR: ffmpeg executable not found at ${FFMPEG_BIN}" >&2
+            ls -la "${PREFIX}/bin" 2>/dev/null || true
+            exit 1
+          fi
+
+          echo '=== strip ==='
+          "${NDK_BIN}/llvm-strip" "${FFMPEG_BIN}"
 
           echo
-          echo '=== installed shared libraries ==='
-          ls -lh "${PREFIX}/lib/"*.so
+          echo '=== installed executable ==='
+          ls -lh "${FFMPEG_BIN}"
 
+          # 检查 ELF 类型
           echo
-          echo '=== ELF header check ==='
-          for so in "${PREFIX}/lib/"*.so; do
-            echo "--- $(basename "$so") ---"
-            "${NDK_BIN}/llvm-readelf" -h "$so" | grep -E 'Class:|Machine:'
-          done
+          echo '=== ELF header ==='
+          "${NDK_BIN}/llvm-readelf" -h "${FFMPEG_BIN}" |
+            grep -E 'Class:|Machine:|Type:'
 
+          # 检查动态依赖
           echo
-          echo '=== NEEDED dependencies ==='
-          for so in "${PREFIX}/lib/"*.so; do
-            echo "--- $(basename "$so") needs: ---"
-            "${NDK_BIN}/llvm-readelf" -d "$so" | grep NEEDED || true
-          done
+          echo '=== NEEDED ==='
+          "${NDK_BIN}/llvm-readelf" -d "${FFMPEG_BIN}" |
+            grep NEEDED || true
 
+          # 检查 16 KB LOAD 段对齐
           echo
-          echo '=== encoder symbols registered in libavcodec.so ==='
-          "${NDK_BIN}/llvm-nm" -D --defined-only "${PREFIX}/lib/libavcodec.so" \
-            | grep -iE 'ff_(aacenc|libfdk|libopus|libmp3lame)' \
-            | head -n 40 || true
+          echo '=== LOAD segment alignment ==='
+          "${NDK_BIN}/llvm-readelf" -W -l "${FFMPEG_BIN}" |
+            grep LOAD
+
+          # 检查配置中的编码器
+          echo
+          echo '=== enabled encoders ==='
+          grep -E '^CONFIG_(AAC|LIBFDK_AAC|LIBFDK_XHE_AAC|LIBOPUS|LIBMP3LAME)_ENCODER=' \
+            ffbuild/config.mak
+
+          # 检查配置中的外部库
+          echo
+          echo '=== enabled external libraries ==='
+          grep -E '^CONFIG_LIB(FDK_AAC|FDK_XHE_AAC|OPUS|MP3LAME)=' \
+            ffbuild/config.mak
+
+          # 输出产物
+          echo
+          echo '=== stage dist ==='
+          mkdir -p "${PREFIX}/dist"
+          cp "${FFMPEG_BIN}" "${PREFIX}/dist/libffmpeg_exec.so"
+          ls -lh "${PREFIX}/dist/"
 
       # --------------------------------------------------
       # Dump config.log on failure
@@ -323,11 +356,11 @@ jobs:
       # Upload
       # --------------------------------------------------
 
-      - name: Upload Android FFmpeg shared libraries
+      - name: Upload Android FFmpeg executable
         if: success()
         uses: actions/upload-artifact@v4
         with:
           name: android-arm64-v8a-ffmpeg
-          path: ${{ github.workspace }}/prebuilt/android-arm64-v8a/
+          path: ${{ github.workspace }}/prebuilt/android-arm64-v8a/dist/
           if-no-files-found: error
           retention-days: 30
