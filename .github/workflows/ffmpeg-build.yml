@@ -224,6 +224,7 @@ jobs:
             --disable-swscale \
             --disable-ffplay \
             --disable-ffprobe \
+            --enable-ffmpeg \
             --disable-doc \
             --disable-debug \
             --enable-static \
